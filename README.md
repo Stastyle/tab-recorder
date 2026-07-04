@@ -2,7 +2,7 @@
 
 Chrome Manifest V3 extension that records the audio output of a browser tab and saves it as a **WebM/Opus** file to a location you choose. Recording is **crash-safe**: the file is flushed to disk every ~10 seconds, so a crash loses at most a few seconds of audio.
 
-An **M4A (AAC)** copy is saved automatically alongside the WebM — under the same base name, chosen once at start — whenever the recording ends: manual Stop & Save, the recorded tab closing, or even an error mid-recording.
+An **M4A (AAC)** copy is saved automatically to your **Downloads folder** — under the same base name as the WebM, chosen once at start — whenever the recording ends: manual Stop & Save, the recorded tab closing, or even an error mid-recording.
 
 ## Features
 
@@ -31,11 +31,11 @@ An **M4A (AAC)** copy is saved automatically alongside the WebM — under the sa
 
 1. Play audio in the tab you want to record.
 2. Click the extension icon, optionally type a recording name (default: `recording_<timestamp>`), then click **Start Recording**.
-3. Pick the folder to save into. Both `<name>.webm` and `<name>.m4a` are created there up front.
+3. Pick where to save the `.webm` (the name field prefills the dialog; rename freely — the `.m4a` follows the final name).
 4. Confirm the `.webm` grows on disk within ~10 s, the waveform animates, the timer counts, and you still hear the tab.
 5. Use **Pause**, **Auto-pause**, or **Mute playback** as needed.
 6. Optionally click **Pop out** to keep the UI visible in a separate window.
-7. Click **Stop & Save** when finished — both files are finalized automatically, no further prompts.
+7. Click **Stop & Save** when finished — the `.webm` is finalized and `<name>.m4a` lands in your **Downloads folder** automatically, no further prompts.
 8. Open the `.webm` and `.m4a` in Chrome, VLC, or another player to verify playback.
 
 ### Which tab gets recorded?
@@ -78,13 +78,12 @@ While recording or paused, a second line shows `Recording: <tab title> · HH:MM:
 
 ## Automatic M4A export
 
-The `.m4a` destination is created at **start**, in the same folder and under the same base name as the `.webm`. When the recording ends — for any reason — the M4A is written automatically, with no dialog.
+The `.m4a` name is fixed at **start** (same base name as the `.webm`). When the recording ends — for any reason — the M4A is saved to the **Downloads folder** via `chrome.downloads`, with no dialog. Downloads is used because it requires no folder picking or file permissions (Chrome's picker blocklist even forbids selecting the Downloads directory itself, which is why a directory-based flow was rejected).
 
 1. **During recording**, a second `MediaRecorder` encodes the same stream to `audio/mp4;codecs=mp4a.40.2` (AAC-LC, 128 kbps) and buffers chunks. It runs **continuously** and is never paused — MP4 tolerates pause/resume gaps poorly, and a complete file matters more than mirroring the WebM's skipped spans.
-2. The `.m4a` handle is created via the directory picked at start and stored in IndexedDB under a separate key (`m4aFileHandle`).
-3. On **Stop & Save** (or tab close), the offscreen engine finalizes the WebM, then writes the buffered `audio/mp4` blob (or runs the fallback) to the `.m4a`.
-4. **On an error mid-recording** (e.g. write permission lost after a very long pause), the engine still flushes the M4A recorder and writes whatever was captured so far to the `.m4a` before reporting the error, so the audio is not lost.
-5. If the M4A write fails, the WebM remains intact and the error is shown in the UI.
+2. On **Stop & Save** (or tab close), the offscreen engine finalizes the WebM, wraps the buffered `audio/mp4` chunks (or the fallback re-encode) in a blob URL, and hands it to the service worker (`{ evt: 'm4aReady' }`), which calls `chrome.downloads.download({ saveAs: false, conflictAction: 'uniquify' })` with the name chosen at start. The engine awaits the round-trip so the blob URL (and the offscreen document) stay alive until the download completes.
+3. **On an error mid-recording** (e.g. WebM write permission lost after a very long pause), the engine still flushes the M4A recorder and downloads whatever was captured so far before reporting the error — the downloads route needs no file permission, so this works precisely when permissions are the problem.
+4. If the M4A save fails, the WebM remains intact and the error is shown in the UI.
 
 **Fallback path:** when live `audio/mp4` recording is unsupported, the engine decodes the WebM to PCM and re-encodes to AAC via WebCodecs `AudioEncoder` + the bundled [mp4-muxer](mp4-muxer.mjs) ([m4a.js](m4a.js)). A dedicated `converting` status is shown while this runs.
 
@@ -113,7 +112,7 @@ Three message vocabularies share `chrome.runtime`: UI uses `{ cmd }`, background
 
 **Stale-state recovery:** on install and browser startup, if storage says `recording` or `paused` but no offscreen document exists, the service worker resets to idle. This prevents a wedged "Stop & Save" UI after an extension reload or service-worker sleep.
 
-**File handles:** the UI calls `showDirectoryPicker()` once at start and creates `<name>.webm` and `<name>.m4a` in the chosen folder. `FileSystemHandle`s cannot cross extension message boundaries, so the UI stores the directory + both file handles in IndexedDB ([idb.js](idb.js)); the offscreen engine reads them back. A later click (pause/stop) re-requests write permission on the **directory**, covering both files at once.
+**File handles:** `showSaveFilePicker()` returns a `FileSystemFileHandle` for the `.webm` that cannot cross extension message boundaries, so the UI stores it in IndexedDB ([idb.js](idb.js)); the offscreen engine reads it back. The `.m4a` needs no handle — it goes through `chrome.downloads` with just a filename kept in `chrome.storage.local` (`m4aName`).
 
 ### Recording pipeline
 
@@ -149,7 +148,7 @@ Disconnects `source` from `AudioContext.destination` only. The `MediaRecorder` a
 
 ```
 tab-recorder/
-├── manifest.json      MV3 manifest (tabCapture, offscreen, storage, tabs) — version source of truth
+├── manifest.json      MV3 manifest (tabCapture, offscreen, storage, tabs, downloads) — version source of truth
 ├── CHANGELOG.md       Version history (popup shows the manifest version)
 ├── background.js      Service worker: routing, storage, offscreen lifecycle
 ├── offscreen.html     Offscreen document shell
@@ -171,7 +170,7 @@ tab-recorder/
 
 1. Load unpacked (see [Installation](#installation)).
 2. Record a tab; verify waveform, timer, pause/resume, auto-pause, mute, and pop-out.
-3. Stop & Save; confirm both `<name>.webm` and `<name>.m4a` appear in the chosen folder with no extra prompt.
+3. Stop & Save; confirm the `.webm` is finalized where you saved it and `<name>.m4a` appears in the Downloads folder with no extra prompt.
 4. Crash test: kill Chrome mid-recording; confirm the file plays up to the last commit.
 
 ### Automated M4A tests

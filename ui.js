@@ -3,7 +3,7 @@
 // it renders whatever the engine reports in chrome.storage.local, and polls
 // chrome.storage.session for the live waveform/timer.
 
-import { storeHandle, getHandle, M4A_KEY, DIR_KEY } from './idb.js';
+import { storeHandle, getHandle } from './idb.js';
 
 const isWindow = new URLSearchParams(location.search).get('mode') === 'window';
 
@@ -128,8 +128,8 @@ function stopPoll() { clearInterval(pollId); pollId = null; }
 
 recordBtn.addEventListener('click', async () => {
   if (status === 'recording' || status === 'paused') {
-    // The M4A destination was already created at start (same base name as the
-    // WebM), so stopping never asks anything — the engine writes both files.
+    // Stopping never asks anything — the engine finalizes the WebM and the
+    // .m4a copy is downloaded automatically under the name chosen at start.
     recordBtn.disabled = true;
     // Ensure we still hold write permission for the final commit (gesture present).
     await ensureWritePermission();
@@ -137,24 +137,29 @@ recordBtn.addEventListener('click', async () => {
     return;
   }
 
-  // The name is set before recording; the folder is picked here. Both the
-  // crash-safe .webm and the .m4a copy are created under that name up front,
-  // so no dialog is needed at stop time (or on an error mid-recording).
+  // The name typed here prefills the save dialog. A regular FILE picker is used
+  // (not a directory picker — Chrome blocks selecting the Downloads folder
+  // itself, so a directory-based flow can't save there). The .m4a copy needs no
+  // location: it is downloaded automatically to the browser's Downloads folder
+  // under the same base name when the recording ends.
   const base = sanitizeName(nameInput.value) || `recording_${fileStamp()}`;
 
-  let dirHandle;
+  let handle;
   try {
-    dirHandle = await window.showDirectoryPicker({ id: 'tab-recorder', mode: 'readwrite' });
+    handle = await window.showSaveFilePicker({
+      suggestedName: `${base}.webm`,
+      types: [{ description: 'WebM Audio', accept: { 'audio/webm': ['.webm'] } }]
+    });
   } catch {
     return; // user cancelled the picker
   }
 
   // Ensure readwrite permission while we still have the user's click gesture.
   try {
-    if (dirHandle.queryPermission &&
-        (await dirHandle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
-      if (dirHandle.requestPermission &&
-          (await dirHandle.requestPermission({ mode: 'readwrite' })) !== 'granted') {
+    if (handle.queryPermission &&
+        (await handle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
+      if (handle.requestPermission &&
+          (await handle.requestPermission({ mode: 'readwrite' })) !== 'granted') {
         return showError('Write permission was denied.');
       }
     }
@@ -163,18 +168,11 @@ recordBtn.addEventListener('click', async () => {
   const tab = await getTargetTab();
   if (!tab) return showError('Could not find a tab to record. Focus the tab first.');
 
-  let webmHandle, m4aHandle;
-  try {
-    webmHandle = await dirHandle.getFileHandle(`${base}.webm`, { create: true });
-    m4aHandle  = await dirHandle.getFileHandle(`${base}.m4a`,  { create: true });
-  } catch (e) {
-    return showError('Could not create the output files: ' + (e?.message || e));
-  }
-
-  await storeHandle(dirHandle, DIR_KEY);
-  await storeHandle(webmHandle);
-  await storeHandle(m4aHandle, M4A_KEY);
-  await send('start', { tabId: tab.id, tabTitle: tab.title || '' });
+  await storeHandle(handle);
+  // The user may have renamed the file in the dialog — the .m4a follows the
+  // FINAL name, so both files share a base name wherever they end up.
+  const m4aName = (sanitizeName(handle.name) || base) + '.m4a';
+  await send('start', { tabId: tab.id, tabTitle: tab.title || '', m4aName });
 });
 
 pauseBtn.addEventListener('click', async () => {
@@ -213,15 +211,14 @@ function showError(msg) {
   errorEl.style.display = 'block';
 }
 
-// Load the stored directory handle (or the legacy file handle) and use the
-// current click's transient activation to call requestPermission(). This keeps
-// the permission 'granted' so that the offscreen document's background
-// createWritable calls (every ~10s) do not hit the "User activation is
-// required" error after long idle/pauses. Re-granting the DIRECTORY covers
-// both the .webm and the .m4a in one prompt.
+// Load the stored handle (if any) and use the current click's transient activation
+// to call requestPermission(). This keeps the permission 'granted' so that the
+// offscreen document's background createWritable calls (every ~10s) do not hit
+// the "User activation is required" error after long idle/pauses. Only the .webm
+// needs this — the .m4a goes through chrome.downloads, no file handle involved.
 async function ensureWritePermission() {
   try {
-    const handle = (await getHandle(DIR_KEY)) || (await getHandle());
+    const handle = await getHandle();
     if (!handle || !handle.queryPermission) return;
     let perm = await handle.queryPermission({ mode: 'readwrite' });
     if (perm !== 'granted' && handle.requestPermission) {

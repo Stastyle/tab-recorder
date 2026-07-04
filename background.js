@@ -57,6 +57,10 @@ function updateBadge(status) {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.cmd) { handleCmd(msg, sendResponse); return true; } // async response
+  // The offscreen engine hands us a blob URL to save as the .m4a — it awaits
+  // our response so it can keep the URL (and itself) alive until the download
+  // lands in the Downloads folder.
+  if (msg?.evt === 'm4aReady') { downloadM4a(msg.url, sendResponse); return true; }
   if (msg?.evt) { handleEvt(msg); return false; }
   return false;
 });
@@ -66,7 +70,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 async function handleCmd(msg, sendResponse) {
   try {
     switch (msg.cmd) {
-      case 'start':        await startRecording(msg.tabId, msg.tabTitle); break;
+      case 'start':        await startRecording(msg.tabId, msg.tabTitle, msg.m4aName); break;
       case 'stop':
         // If the engine is gone (stale state), there's nothing to forward to —
         // reset directly so the user isn't stuck on a dead "Stop & Save".
@@ -99,7 +103,7 @@ async function handleCmd(msg, sendResponse) {
   }
 }
 
-async function startRecording(tabId, tabTitle) {
+async function startRecording(tabId, tabTitle, m4aName) {
   let streamId;
   try {
     streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
@@ -111,6 +115,7 @@ async function startRecording(tabId, tabTitle) {
   await chrome.storage.local.set({
     recordingTabId: tabId,
     tabTitle: tabTitle || '',
+    m4aName: m4aName || 'recording.m4a', // filename for the automatic M4A download
     error: '',
     startedAt: Date.now()
   });
@@ -150,6 +155,43 @@ async function handleEvt(msg) {
       await chrome.storage.session.set({ waveform: msg.waveform, elapsedMs: msg.elapsedMs });
       break;
   }
+}
+
+// ── Automatic M4A download ───────────────────────────────────────────────────
+// Save the engine's blob URL to the Downloads folder under the name chosen at
+// start. chrome.downloads needs no user gesture and no folder permission, so
+// this works on every end of recording — including the error path.
+
+async function downloadM4a(url, sendResponse) {
+  try {
+    const { m4aName } = await chrome.storage.local.get('m4aName');
+    const id = await chrome.downloads.download({
+      url,
+      filename: m4aName || 'recording.m4a',
+      saveAs: false,             // never prompt — the name was chosen at start
+      conflictAction: 'uniquify' // recording (1).m4a rather than overwrite
+    });
+    await waitForDownload(id);
+    sendResponse({ ok: true });
+  } catch (e) {
+    sendResponse({ ok: false, error: e?.message || String(e) });
+  }
+}
+
+function waitForDownload(id) {
+  return new Promise((resolve, reject) => {
+    const listener = (delta) => {
+      if (delta.id !== id || !delta.state) return;
+      if (delta.state.current === 'complete') {
+        chrome.downloads.onChanged.removeListener(listener);
+        resolve();
+      } else if (delta.state.current === 'interrupted') {
+        chrome.downloads.onChanged.removeListener(listener);
+        reject(new Error(delta.error?.current || 'download interrupted'));
+      }
+    };
+    chrome.downloads.onChanged.addListener(listener);
+  });
 }
 
 // ── Offscreen lifecycle ──────────────────────────────────────────────────────

@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Tab Audio Recorder",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Records the audio of a chosen tab to a crash-safe WebM/Opus file.",
   "permissions": [
     "tabCapture",
     "offscreen",
     "storage",
     "tabs",
-    "notifications"
+    "notifications",
+    "downloads"
   ],
   "background": {
     "service_worker": "background.js"

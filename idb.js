@@ -6,12 +6,8 @@ const DB_NAME = 'tab-recorder';
 const STORE   = 'handles';
 const KEY     = 'fileHandle';
 
-// Separate slot for the M4A destination, created alongside the WebM at start.
-export const M4A_KEY = 'm4aFileHandle';
-
-// The destination directory, kept so a later user gesture (pause/stop click)
-// can re-request write permission for both files at once.
-export const DIR_KEY = 'dirHandle';
+// Only the .webm needs a handle — the .m4a copy is saved via chrome.downloads
+// (no FileSystemHandle involved), so a single slot suffices.
 
 function openDB() {
   return new Promise((resolve, reject) => {

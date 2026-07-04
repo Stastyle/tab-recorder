@@ -3,6 +3,14 @@
 All notable changes to this extension are documented here.
 The version shown at the bottom of the popup comes from [manifest.json](manifest.json) — bump it there and add an entry here in the same change.
 
+## 2.1.1 — 2026-07-04
+
+### Fixed
+- **Could not save into the Downloads folder**: 2.1.0 used a directory picker at start, but Chrome's File System Access blocklist forbids selecting the Downloads folder itself. Start is back to a regular save dialog for the `.webm` (works anywhere, including Downloads).
+
+### Changed
+- The `.m4a` copy is now saved via `chrome.downloads` to the browser's Downloads folder — same base name as the `.webm`, no dialog, no folder or file permission needed (new `downloads` permission). This also makes the error-path M4A salvage independent of file-permission loss.
+
 ## 2.1.0 — 2026-07-04
 
 ### Changed

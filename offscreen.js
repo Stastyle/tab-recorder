@@ -20,7 +20,7 @@
 // ~10s we commit the full blob to the chosen file and close() it — close is
 // what actually flushes to disk, so a crash loses at most one commit interval.
 
-import { getHandle, M4A_KEY } from './idb.js';
+import { getHandle } from './idb.js';
 import { encodeM4a, AAC_SAMPLE_RATE } from './m4a.js';
 
 const COMMIT_INTERVAL = 10_000; // ms — how often we flush to disk
@@ -132,9 +132,9 @@ async function start(streamId) {
 
   // Second recorder for the M4A copy. It encodes AAC/MP4 live off the same
   // stream — the most reliable route (decode-then-reencode of the WebM was
-  // fragile). The .m4a destination was created at start alongside the .webm,
-  // and the copy is written automatically on EVERY end of recording — manual
-  // stop, tab close, or an error (see salvageM4a). It runs CONTINUOUSLY and
+  // fragile). The copy is downloaded automatically to the Downloads folder on
+  // EVERY end of recording — manual stop, tab close, or an error (see
+  // salvageM4a). It runs CONTINUOUSLY and
   // is never paused: MP4 tolerates pause/resume gaps poorly, and a complete valid
   // file matters more than mirroring the WebM's skipped spans for an extra copy.
   m4aRecorder = null;
@@ -202,22 +202,15 @@ async function stop(convertM4a = true) {
   teardownMedia();
 
   let m4aSaved = false;
-  if (convertM4a) {
-    const m4aHandle = await getHandle(M4A_KEY).catch(() => null);
-    if (!m4aHandle) {
-      // Recording started under the old flow (no .m4a picked at start) — the
-      // WebM is saved; there is simply no M4A destination to write to.
-      console.log('[offscreen] stop: no M4A save location — skipping the M4A copy');
-    } else {
-      try {
-        sendStatus('converting');
-        await saveM4a(m4aHandle, m4aBlob, webmBlob);
-        m4aSaved = true;
-      } catch (e) {
-        // The WebM is intact; report the M4A failure rather than silently
-        // dropping it. No salvage — that would just retry the same write.
-        return fail('M4A save failed: ' + (e?.message || e), { salvage: false });
-      }
+  if (convertM4a && (m4aBlob || webmBlob)) {
+    try {
+      sendStatus('converting');
+      await saveM4a(m4aBlob, webmBlob);
+      m4aSaved = true;
+    } catch (e) {
+      // The WebM is intact; report the M4A failure rather than silently
+      // dropping it. No salvage — that would just retry the same download.
+      return fail('M4A save failed: ' + (e?.message || e), { salvage: false });
     }
   }
 
@@ -225,18 +218,15 @@ async function stop(convertM4a = true) {
 }
 
 // ── M4A export (automatic, on every end of recording) ───────────────────────
-// Write the M4A copy to the .m4a created at start (same base name as the WebM).
+// The .m4a is saved to the Downloads folder via chrome.downloads (the service
+// worker does the download; see 'm4aReady'). No file handle and no permission
+// involved — this also sidesteps Chrome's picker blocklist on Downloads.
 //   Primary path: the live audio/mp4 MediaRecorder already encoded the file —
-//     just write its buffered bytes (same proven mechanism as the WebM).
+//     just hand over its buffered bytes.
 //   Fallback path (older Chrome without audio/mp4 recording): decode the WebM
 //     back to PCM and re-encode to AAC with WebCodecs (see m4a.js).
 
-async function saveM4a(m4aHandle, m4aBlob, webmBlob) {
-  if (m4aHandle.queryPermission) {
-    const perm = await m4aHandle.queryPermission({ mode: 'readwrite' });
-    if (perm !== 'granted') throw new Error('write permission lost for M4A file');
-  }
-
+async function saveM4a(m4aBlob, webmBlob) {
   let outBlob = (m4aBlob && m4aBlob.size) ? m4aBlob : null;
   console.log('[offscreen] saveM4a: liveBytes=%d → %s', m4aBlob ? m4aBlob.size : 0,
     outBlob ? 'writing live M4A' : 'falling back to WebM decode');
@@ -260,10 +250,25 @@ async function saveM4a(m4aHandle, m4aBlob, webmBlob) {
 
   if (!outBlob.size) throw new Error('produced an empty file');
 
-  console.log('[offscreen] saveM4a: writing %d bytes to the chosen .m4a', outBlob.size);
-  const writable = await m4aHandle.createWritable({ keepExistingData: false });
-  await writable.write(outBlob);
-  await writable.close(); // durability point, same as the WebM commit
+  console.log('[offscreen] saveM4a: downloading %d bytes as the .m4a', outBlob.size);
+  await downloadViaBackground(outBlob);
+}
+
+// Hand the blob to the service worker as an object URL; it saves it via
+// chrome.downloads under the name chosen at start. The URL — and therefore this
+// document — must stay alive until the download completes, hence the await on
+// the round-trip response.
+async function downloadViaBackground(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const res = await Promise.race([
+      chrome.runtime.sendMessage({ evt: 'm4aReady', url }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('download timed out')), 60_000))
+    ]);
+    if (!res || !res.ok) throw new Error(res?.error || 'download failed');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 async function fail(message, { salvage = true } = {}) {
@@ -284,8 +289,10 @@ async function fail(message, { salvage = true } = {}) {
   sendStatus('error', message); // background persists + closes this document
 }
 
-// Best-effort: flush the live M4A recorder and write its buffer to the .m4a.
+// Best-effort: flush the live M4A recorder and download its buffer as the .m4a.
 // Used only on the error path — the normal path goes through stop()/saveM4a().
+// chrome.downloads needs no file permission, so this works even when the WebM
+// commit failed precisely because write permission was lost.
 async function salvageM4a() {
   if (m4aRecorder && m4aRecorder.state !== 'inactive') {
     await new Promise((resolve) => {
@@ -294,17 +301,9 @@ async function salvageM4a() {
     });
   }
   if (!m4aChunks.length) return false;
-  const m4aHandle = await getHandle(M4A_KEY);
-  if (!m4aHandle) return false;
-  if (m4aHandle.queryPermission &&
-      (await m4aHandle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
-    return false; // same permission loss as the WebM — nothing we can do headless
-  }
   const blob = new Blob(m4aChunks, { type: 'audio/mp4' });
-  console.log('[offscreen] salvageM4a: writing %d bytes after error', blob.size);
-  const writable = await m4aHandle.createWritable({ keepExistingData: false });
-  await writable.write(blob);
-  await writable.close();
+  console.log('[offscreen] salvageM4a: downloading %d bytes after error', blob.size);
+  await downloadViaBackground(blob);
   return true;
 }
 
