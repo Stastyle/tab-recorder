@@ -21,13 +21,12 @@
 // what actually flushes to disk, so a crash loses at most one commit interval.
 
 import { getHandle, M4A_KEY } from './idb.js';
-import { encodeM4a, AAC_SAMPLE_RATE } from './m4a.js';
+import { encodeM4a, AAC_SAMPLE_RATE, isM4aSupported, M4A_MIME } from './m4a.js';
 
 const COMMIT_INTERVAL = 10_000; // ms — how often we flush to disk
 const TICK_INTERVAL   = 100;    // ms — waveform / timer refresh
 const BANDS           = 10;     // waveform bars
 const BITRATE         = 128_000;
-const M4A_MIME        = 'audio/mp4;codecs=mp4a.40.2'; // AAC-LC in MP4, for the automatic M4A copy
 
 let audioCtx = null, rawStream = null, source = null, analyser = null, recorder = null;
 let m4aRecorder = null;  // second recorder, encodes the M4A copy live
@@ -47,6 +46,9 @@ let pauseStartedAt = 0;  // start of the current pause (0 when not paused)
 let committing = false;
 let stopping = false;
 let active = false;      // a recording session is live or being set up
+let permissionLost = false; // write grant died with the UI window that requested it
+
+let m4aSupported = false; // resolved from m4aSupportPromise in start()
 
 chrome.runtime.onMessage.addListener((msg) => {
   if (!msg || !msg.action) return; // UI uses .cmd, background events use .evt
@@ -60,8 +62,18 @@ chrome.runtime.onMessage.addListener((msg) => {
     case 'autoPause':   if (!manuallyPaused && !autoPaused) doAutoPause(); break;
     case 'autoResume':  if (autoPaused) doAutoResume();                    break;
     case 'setMute':     setMute(!!msg.muted);                              break;
+    case 'recheckPermission': recheckPermission();                         break;
   }
 });
+
+// Check M4A support and notify background
+async function checkM4aSupport() {
+  const ok = await isM4aSupported();
+  sendEvt({ m4aSupport: ok });
+  return ok;
+}
+
+const m4aSupportPromise = checkM4aSupport();
 
 // Tell the service worker we're alive so it can hand us the start message
 // without racing this module's listener registration.
@@ -69,7 +81,7 @@ sendEvt({ evt: 'ready' });
 
 function sendEvt(payload)            { chrome.runtime.sendMessage(payload).catch(() => {}); }
 function sendStatus(status, error = '', extra = {}) {
-  sendEvt({ evt: 'status', status, error: error || '', ...extra });
+  sendEvt({ evt: 'status', status, error: error || '', permissionLost, ...extra });
 }
 function sendLive(waveform, elapsed) { sendEvt({ evt: 'live', waveform, elapsedMs: elapsed }); }
 
@@ -77,6 +89,10 @@ function sendLive(waveform, elapsed) { sendEvt({ evt: 'live', waveform, elapsedM
 
 async function start(streamId) {
   try {
+    // The support check runs on module load; wait for it so the M4A recorder
+    // below is gated on the real answer, not a race.
+    m4aSupported = await m4aSupportPromise;
+
     fileHandle = await getHandle(); // IndexedDB is available in offscreen docs
     if (!fileHandle) return fail('No save location was set.');
 
@@ -138,7 +154,7 @@ async function start(streamId) {
   // is never paused: MP4 tolerates pause/resume gaps poorly, and a complete valid
   // file matters more than mirroring the WebM's skipped spans for an extra copy.
   m4aRecorder = null;
-  if (MediaRecorder.isTypeSupported(M4A_MIME)) {
+  if (m4aSupported && MediaRecorder.isTypeSupported(M4A_MIME)) {
     try {
       m4aRecorder = new MediaRecorder(rawStream, { mimeType: M4A_MIME, audioBitsPerSecond: BITRATE });
       m4aRecorder.ondataavailable = (e) => { if (e.data && e.data.size) m4aChunks.push(e.data); };
@@ -195,18 +211,25 @@ async function stop(convertM4a = true) {
   console.log('[offscreen] stop: convertM4a=%s liveBytes=%d webmChunks=%d',
     convertM4a, m4aBlob ? m4aBlob.size : 0, chunks.length);
 
-  // Final WebM flush. On failure, commit() routes through fail(), which
-  // salvages the M4A and reports the error — nothing left to do here.
-  if (!await commit({ force: true })) return;
+  // Final WebM flush. On failure, commit() routes through fail() or
+  // handlePermissionLost() — nothing left to do here.
+  if (!await commit({ force: true })) {
+    // A permission loss at stop time is terminal: there is no UI left to
+    // re-grant (stop is a final action), so fail with a clear message.
+    if (permissionLost) {
+      await fail('Saving failed: write permission to the output file was lost. Recording stopped. Re-select a save location to start again.');
+    }
+    return;
+  }
 
   teardownMedia();
 
   let m4aSaved = false;
-  if (convertM4a) {
+  if (convertM4a && m4aSupported) {
     const m4aHandle = await getHandle(M4A_KEY).catch(() => null);
     if (!m4aHandle) {
-      // Recording started under the old flow (no .m4a picked at start) — the
-      // WebM is saved; there is simply no M4A destination to write to.
+      // No .m4a destination (browser doesn't support M4A, or its creation
+      // failed) — the WebM is saved; there is simply no M4A copy to write.
       console.log('[offscreen] stop: no M4A save location — skipping the M4A copy');
     } else {
       try {
@@ -214,9 +237,9 @@ async function stop(convertM4a = true) {
         await saveM4a(m4aHandle, m4aBlob, webmBlob);
         m4aSaved = true;
       } catch (e) {
-        // The WebM is intact; report the M4A failure rather than silently
-        // dropping it. No salvage — that would just retry the same write.
-        return fail('M4A save failed: ' + (e?.message || e), { salvage: false });
+        // M4A failure is non-fatal: WebM is intact, just log the error
+        console.error('[offscreen] M4A save failed:', e?.message || e);
+        sendEvt({ m4aDisabled: true, reason: e?.message || String(e) });
       }
     }
   }
@@ -419,9 +442,12 @@ async function commit({ force = false } = {}) {
   } catch (e) {
     committing = false;
     const msg = e?.message || String(e);
-    // Surface a user-friendly notice instead of raw DOMException.
+    // Permission loss is not fatal: the grant is tied to the UI window that
+    // requested it, so closing that window mid-recording revokes it. Keep the
+    // recording alive in memory and wait for the UI to re-grant (see
+    // handlePermissionLost / recheckPermission).
     if (/user activation|permission lost|write permission/i.test(msg)) {
-      await fail('Saving failed: write permission to the output file was lost. Recording stopped. Re-select a save location to start again.');
+      await handlePermissionLost();
     } else {
       await fail('Saving failed: ' + msg);
     }
@@ -429,6 +455,34 @@ async function commit({ force = false } = {}) {
   }
   committing = false;
   return true;
+}
+
+// ── Permission loss (UI window closed mid-recording) ─────────────────────────
+
+// The write grant is tied to the UI document that requested it (popup /
+// pop-out window). If that window closes mid-recording, the grant dies with it
+// and this offscreen engine cannot re-grant headless (no user gesture). Instead
+// of failing the recording, keep it alive in memory and wait for the UI to
+// re-grant (user gesture) and send 'recheckPermission'.
+// ponytail: chunks accumulate in RAM while waiting (~1 MB/min at 128 kbps);
+// acceptable for typical sessions, revisit if multi-hour headless recordings matter.
+async function handlePermissionLost() {
+  if (permissionLost) return;
+  permissionLost = true;
+  clearInterval(commitTimer); commitTimer = null;
+  console.warn('[offscreen] write permission lost — recording continues in memory until the UI re-grants access');
+  sendStatus((manuallyPaused || autoPaused) ? 'paused' : 'recording');
+}
+
+async function recheckPermission() {
+  if (!fileHandle || !fileHandle.queryPermission) return;
+  const perm = await fileHandle.queryPermission({ mode: 'readwrite' });
+  if (perm !== 'granted') return; // still waiting for the user to re-grant
+  permissionLost = false;
+  const paused = manuallyPaused || autoPaused;
+  sendStatus(paused ? 'paused' : 'recording');
+  if (!paused && !commitTimer) commitTimer = setInterval(commit, COMMIT_INTERVAL);
+  await commit({ force: true });
 }
 
 // ── Teardown ─────────────────────────────────────────────────────────────────
@@ -446,6 +500,7 @@ function teardownMedia() {
   muted = false;
   pausedAccumMs = 0; pauseStartedAt = 0;
   active = false;
+  permissionLost = false;
 }
 
 function tryCall(fn) { try { fn(); } catch { /* ignore teardown errors */ } }

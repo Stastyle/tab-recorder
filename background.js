@@ -3,7 +3,7 @@
 // from the offscreen engine into storage writes the UI can read.
 //
 // Three message vocabularies share chrome.runtime:
-//   UI         -> background : { cmd: ... }     (start/stop/pause/resume/setAutoPause/popOut)
+//   UI         -> background : { cmd: ... }     (start/stop/pause/resume/setAutoPause/setMute)
 //   background -> offscreen  : { action: ... }  (startRecordingOffscreen/...)
 //   offscreen  -> background : { evt: ... }     (ready/status/live)
 // Each listener handles only its own shape.
@@ -15,6 +15,11 @@ let pendingStart = null; // { streamId, autoPause } awaiting the offscreen doc
 chrome.runtime.onInstalled.addListener(initState);
 chrome.runtime.onStartup.addListener(initState);
 
+// When user clicks extension icon, open pop-out window
+chrome.action.onClicked.addListener(() => {
+  openPopout();
+});
+
 // Storage outlives the offscreen engine: if the SW slept or the extension
 // reloaded mid-recording, storage still says 'recording'/'paused' while the
 // engine is gone. That stale state makes the UI show "Stop & Save" with nothing
@@ -23,7 +28,7 @@ chrome.runtime.onStartup.addListener(initState);
 async function initState() {
   const { status } = await chrome.storage.local.get('status');
   if (!status) {
-    await chrome.storage.local.set({ status: 'idle', autoPause: false, muted: false });
+    await chrome.storage.local.set({ status: 'idle', autoPause: false, muted: false, permissionLost: false });
   } else if ((status === 'recording' || status === 'paused') && !(await hasOffscreen())) {
     await resetToIdle();
   }
@@ -33,12 +38,12 @@ async function initState() {
 
 async function resetToIdle() {
   pendingStart = null;
-  await chrome.storage.local.set({ status: 'idle', error: '' });
+  await chrome.storage.local.set({ status: 'idle', error: '', permissionLost: false });
   await chrome.storage.session.remove(['waveform', 'elapsedMs']);
   updateBadge('idle');
 }
 
-// Toolbar badge so recording state is visible without opening the popup.
+// Toolbar badge so recording state is visible without opening the UI.
 function updateBadge(status) {
   const styles = {
     recording:  { text: 'REC', color: '#e53e3e', title: 'Recording — click to manage' },
@@ -56,14 +61,16 @@ function updateBadge(status) {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.cmd) { handleCmd(msg, sendResponse); return true; } // async response
+  if (msg?.cmd) { return handleCmd(msg); } // return promise for async response
   if (msg?.evt) { handleEvt(msg); return false; }
+  if ('m4aSupport' in msg) { chrome.storage.local.set({ m4aSupported: msg.m4aSupport }); return false; }
+  if (msg?.m4aDisabled) { chrome.storage.local.set({ m4aSupported: false }); return false; }
   return false;
 });
 
 // ── UI commands ──────────────────────────────────────────────────────────────
 
-async function handleCmd(msg, sendResponse) {
+async function handleCmd(msg) {
   try {
     switch (msg.cmd) {
       case 'start':        await startRecording(msg.tabId, msg.tabTitle); break;
@@ -89,17 +96,27 @@ async function handleCmd(msg, sendResponse) {
         await forward('setMute', { muted });
         break;
       }
-      case 'popOut':       await openPopout(); break;
-      default: sendResponse({ ok: false, error: 'unknown cmd' }); return;
+      case 'recheckPermission': await forward('recheckPermission'); break;
+      default: return { ok: false, error: 'unknown cmd' };
     }
-    sendResponse({ ok: true });
+    return { ok: true };
   } catch (e) {
     await setError(e?.message || String(e));
-    sendResponse({ ok: false, error: e?.message || String(e) });
+    return { ok: false, error: e?.message || String(e) };
   }
 }
 
 async function startRecording(tabId, tabTitle) {
+  // Write status immediately so UI sees it when reopening
+  await chrome.storage.local.set({
+    status: 'recording',
+    recordingTabId: tabId,
+    tabTitle: tabTitle || '',
+    error: '',
+    startedAt: Date.now()
+  });
+  updateBadge('recording');
+
   let streamId;
   try {
     streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
@@ -108,12 +125,7 @@ async function startRecording(tabId, tabTitle) {
   }
   const { autoPause, muted } = await chrome.storage.local.get(['autoPause', 'muted']);
   pendingStart = { streamId, autoPause: !!autoPause, muted: !!muted };
-  await chrome.storage.local.set({
-    recordingTabId: tabId,
-    tabTitle: tabTitle || '',
-    error: '',
-    startedAt: Date.now()
-  });
+
   // A fresh offscreen doc announces itself with { evt:'ready' }, which triggers
   // the start. An already-open doc won't, so poke it directly in that case.
   const created = await ensureOffscreen();
@@ -133,7 +145,7 @@ async function handleEvt(msg) {
       sendStartToOffscreen();
       break;
     case 'status':
-      await chrome.storage.local.set({ status: msg.status, error: msg.error || '' });
+      await chrome.storage.local.set({ status: msg.status, error: msg.error || '', permissionLost: !!msg.permissionLost });
       updateBadge(msg.status);
       if (msg.status === 'error') {
         await showNotification('tab-recorder-error', msg.error, 2);
@@ -241,7 +253,7 @@ async function applyAudibleNow() {
 // ── Pop-out window (persistent, detachable view) ─────────────────────────────
 
 async function openPopout() {
-  const targetUrl = chrome.runtime.getURL('ui.html?mode=window');
+  const targetUrl = chrome.runtime.getURL('ui.html');
   const basePath  = targetUrl.split('?')[0];
   const { popoutWindowId } = await chrome.storage.local.get('popoutWindowId');
 

@@ -1,11 +1,9 @@
-// Shared controller/viewer for both the toolbar popup (default) and the
-// detachable pop-out window (?mode=window). It never assumes recording state —
+// Controller/viewer for the pop-out window. It never assumes recording state —
 // it renders whatever the engine reports in chrome.storage.local, and polls
 // chrome.storage.session for the live waveform/timer.
 
 import { storeHandle, getHandle, M4A_KEY, DIR_KEY } from './idb.js';
-
-const isWindow = new URLSearchParams(location.search).get('mode') === 'window';
+import { isM4aSupported } from './m4a.js';
 
 const $ = (id) => document.getElementById(id);
 const recordBtn    = $('recordBtn');
@@ -13,12 +11,15 @@ const nameInput    = $('nameInput');
 const pauseBtn     = $('pauseBtn');
 const autoPauseBtn = $('autoPauseBtn');
 const muteBtn      = $('muteBtn');
-const popoutBtn    = $('popoutBtn');
 const dot          = $('dot');
 const statusText   = $('statusText');
 const recInfo      = $('recInfo');
 const errorEl      = $('error');
+const permLostEl   = $('permLost');
+const keepOpenNotice = $('keepOpenNotice');
+const reconnectBtn = $('reconnectBtn');
 const waveform     = $('waveform');
+const m4aNotice    = $('m4aNotice');
 
 const bars = Array.from({ length: 10 }, () => {
   const b = document.createElement('div');
@@ -26,11 +27,6 @@ const bars = Array.from({ length: 10 }, () => {
   waveform.appendChild(b);
   return b;
 });
-
-if (isWindow) {
-  popoutBtn.style.display = 'none';
-  document.body.classList.add('window-mode');
-}
 
 // Version comes from the manifest — single source of truth, no hardcoding here.
 $('version').textContent = 'v' + chrome.runtime.getManifest().version;
@@ -44,13 +40,18 @@ let pollId = null;
 init();
 
 async function init() {
-  const s = await chrome.storage.local.get(['status', 'tabTitle', 'autoPause', 'muted', 'error']);
+  const s = await chrome.storage.local.get(['status', 'tabTitle', 'autoPause', 'muted', 'error', 'm4aSupported', 'permissionLost']);
   render(s);
+  m4aNotice.style.display = (s.m4aSupported === false) ? 'block' : 'none';
+
   // Stay in sync with the engine and the other view.
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    if (changes.status || changes.error || changes.tabTitle || changes.autoPause || changes.muted) {
-      chrome.storage.local.get(['status', 'tabTitle', 'autoPause', 'muted', 'error']).then(render);
+    if (changes.status || changes.error || changes.tabTitle || changes.autoPause || changes.muted || changes.permissionLost) {
+      chrome.storage.local.get(['status', 'tabTitle', 'autoPause', 'muted', 'error', 'permissionLost']).then(render);
+    }
+    if (changes.m4aSupported) {
+      m4aNotice.style.display = (changes.m4aSupported.newValue === false) ? 'block' : 'none';
     }
   });
 }
@@ -69,6 +70,14 @@ function render(s = {}) {
 
   errorEl.style.display = (status === 'error' && s.error) ? 'block' : 'none';
   if (status === 'error' && s.error) errorEl.textContent = s.error;
+
+  // The write grant is tied to the UI window that requested it; if that window
+  // closed mid-recording, the engine keeps recording in memory but cannot write
+  // to disk until the user re-grants access here.
+  permLostEl.style.display = (active && s.permissionLost) ? 'block' : 'none';
+
+  // Crash-safe flushing needs the granting window to stay open — warn up front.
+  keepOpenNotice.style.display = active ? 'block' : 'none';
 
   recordBtn.textContent = active ? 'Stop & Save' : (converting ? 'Converting…' : 'Start Recording');
   recordBtn.classList.toggle('recording', active);
@@ -137,10 +146,13 @@ recordBtn.addEventListener('click', async () => {
     return;
   }
 
-  // The name is set before recording; the folder is picked here. Both the
-  // crash-safe .webm and the .m4a copy are created under that name up front,
-  // so no dialog is needed at stop time (or on an error mid-recording).
+  // The name is set before recording; the folder is picked here. M4A support is
+  // detected first so the .m4a destination is created alongside the .webm only
+  // when this browser can actually fill it — no empty .m4a otherwise.
   const base = sanitizeName(nameInput.value) || `recording_${fileStamp()}`;
+
+  const tab = await getTargetTab();
+  if (!tab) return showError('Could not find a tab to record. Focus the tab first.');
 
   let dirHandle;
   try {
@@ -149,32 +161,20 @@ recordBtn.addEventListener('click', async () => {
     return; // user cancelled the picker
   }
 
-  // Ensure readwrite permission while we still have the user's click gesture.
-  try {
-    if (dirHandle.queryPermission &&
-        (await dirHandle.queryPermission({ mode: 'readwrite' })) !== 'granted') {
-      if (dirHandle.requestPermission &&
-          (await dirHandle.requestPermission({ mode: 'readwrite' })) !== 'granted') {
-        return showError('Write permission was denied.');
-      }
-    }
-  } catch { /* some Chrome builds lack these on extension pages — proceed */ }
-
-  const tab = await getTargetTab();
-  if (!tab) return showError('Could not find a tab to record. Focus the tab first.');
-
+  const m4aSupported = await isM4aSupported();
   let webmHandle, m4aHandle;
   try {
     webmHandle = await dirHandle.getFileHandle(`${base}.webm`, { create: true });
-    m4aHandle  = await dirHandle.getFileHandle(`${base}.m4a`,  { create: true });
+    if (m4aSupported) m4aHandle = await dirHandle.getFileHandle(`${base}.m4a`, { create: true });
   } catch (e) {
     return showError('Could not create the output files: ' + (e?.message || e));
   }
 
   await storeHandle(dirHandle, DIR_KEY);
   await storeHandle(webmHandle);
-  await storeHandle(m4aHandle, M4A_KEY);
-  await send('start', { tabId: tab.id, tabTitle: tab.title || '' });
+  if (m4aHandle) await storeHandle(m4aHandle, M4A_KEY);
+
+  chrome.runtime.sendMessage({ cmd: 'start', tabId: tab.id, tabTitle: tab.title || '' });
 });
 
 pauseBtn.addEventListener('click', async () => {
@@ -188,16 +188,17 @@ pauseBtn.addEventListener('click', async () => {
 });
 autoPauseBtn.addEventListener('click', () => send('setAutoPause', { enabled: !autoPauseEnabled }));
 muteBtn.addEventListener('click', () => send('setMute', { muted: !muteEnabled }));
-popoutBtn.addEventListener('click', () => send('popOut'));
 
-// In the popup, the active tab of the current window is the target. In the
-// pop-out window (its own popup-type window), fall back to the last focused
-// normal browser window's active tab.
+// Re-grant write access after the granting window was closed mid-recording.
+// This click is the user gesture requestPermission() needs; the engine then
+// resumes committing to disk.
+reconnectBtn.addEventListener('click', async () => {
+  await ensureWritePermission();
+  await send('recheckPermission');
+});
+
+// Pop-out window: get the active tab from the last focused normal browser window
 async function getTargetTab() {
-  if (!isWindow) {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    return tab;
-  }
   const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'], populate: true });
   return win?.tabs?.find(t => t.active);
 }

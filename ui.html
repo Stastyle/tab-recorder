@@ -12,14 +12,19 @@
   </div>
   <div id="recInfo" class="rec-info"></div>
   <div id="error" class="error"></div>
+  <div id="permLost" class="perm-lost" style="display:none">
+    <span>Write access to the save folder was lost — recording continues in memory.</span>
+    <button id="reconnectBtn">Reconnect save folder</button>
+  </div>
+  <div id="keepOpenNotice" class="keep-open-notice" style="display:none">Keep this window open while recording — closing it stops crash-safe saving.</div>
   <div id="waveform"></div>
   <input id="nameInput" type="text" placeholder="Recording name (optional)" autocomplete="off" spellcheck="false">
   <button id="recordBtn">Start Recording</button>
   <button id="pauseBtn">Pause</button>
   <button id="autoPauseBtn">Auto-pause: Off</button>
   <button id="muteBtn">Mute playback: Off</button>
-  <button id="popoutBtn">Pop out &#8599;</button>
   <p class="hint">Pick a folder to save into. Both a crash-safe .webm and an .m4a copy are saved there under this name, automatically on stop.</p>
+  <div id="m4aNotice" class="m4a-notice" style="display:none">M4A not supported on this browser — only WebM will be saved</div>
   <div id="version" class="version"></div>
   <script type="module" src="ui.js"></script>
 </body>
